@@ -51,11 +51,14 @@ jobs:
         run: |
           set -euo pipefail
           git init -q app_seaway
+          # Git-for-Windows defaults to core.autocrlf=true, which rewrites the
+          # checkout to CRLF and makes the LF-context patch fail to apply.
+          git -C app_seaway config core.autocrlf false
           git -C app_seaway remote add origin https://github.com/librewolfsigma/dlm.git
           git -C app_seaway fetch -q --depth 1 origin "$SEAWAY_REF"
           git -C app_seaway checkout -q FETCH_HEAD
           echo "SEAWAY_SHA=$(git -C app_seaway rev-parse HEAD)"
-          git -C app_seaway apply --verbose "$GITHUB_WORKSPACE/gui_smoke.patch"
+          git -C app_seaway apply --verbose --ignore-whitespace "$GITHUB_WORKSPACE/gui_smoke.patch"
           echo "smoke-shots patch applied"
 
       - name: Build engine binaries (dlm-cli + dlm-daemon)
