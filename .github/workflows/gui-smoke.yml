@@ -24,7 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
+        # macos-15 pinned (not macos-latest): since Nov 2026 GitHub's standard
+        # ARM pool (macos-26) is capacity-constrained; queued jobs get
+        # cancelled after ~15 min. GitHub staff recommend pinning macos-15
+        # until the added Mac capacity lands (Jan-Feb 2027).
     env:
       SEAWAY_REF: ${{ github.event.inputs.seaway_ref || 'caea30c8d9bfe44547279689f59e5ee22ab4a582' }}
       SMOKE_URL: "https://example.com/seaway-smoke-test.bin"
@@ -153,30 +157,49 @@ jobs:
           $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
           if ($null -eq $ico) { throw "No embedded PE icon found in $exe" }
           $ico.ToBitmap().Save((Join-Path $PWD "gui-shots\00_exe_icon.png"))
-          Write-Host "PE icon extracted OK"
+          Write-Host "[smoke] PE icon extracted OK"
 
-          # 2. Queue one paused job (auto-spawns the daemon beside dlm-cli.exe)
-          & "win-dist\dlm-cli.exe" add $env:SMOKE_URL --filename seaway-smoke-test.bin --paused | Out-Null
+          # 2. Queue one paused job (auto-spawns the daemon beside dlm-cli.exe).
+          #    Hard-bounded: the CLI itself waits at most 3 s for the daemon.
+          $cli = (Resolve-Path "win-dist\dlm-cli.exe").Path
+          $add = Start-Process -FilePath $cli `
+            -ArgumentList "add",$env:SMOKE_URL,"--filename","seaway-smoke-test.bin","--paused" -PassThru -WindowStyle Hidden
+          if (-not $add.WaitForExit(20000)) { $add.Kill(); throw "dlm-cli add hung" }
+          Write-Host "[smoke] dlm-cli add exit code: $($add.ExitCode)"
+          if ($add.ExitCode -ne 0) { throw "dlm-cli add failed with exit code $($add.ExitCode)" }
 
           # 3. Launch UI in smoke mode
           $ui = Start-Process -FilePath $exe -ArgumentList "--smoke-shots","gui-shots" -PassThru
+          Write-Host "[smoke] UI launched, pid $($ui.Id)"
 
-          # 4. Best-effort capture of the real Windows desktop + taskbar while the UI is up
-          try {
-            Start-Sleep -Seconds 3
-            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-            $bmp.Save((Join-Path $PWD "gui-shots\99_windows_desktop_taskbar.png"))
-            $g.Dispose(); $bmp.Dispose()
-          } catch {
-            Write-Warning "Desktop capture failed (session without a visible desktop): $($_.Exception.Message)"
+          # 4. Best-effort capture of the real Windows desktop + taskbar while
+          #    the UI is up. CopyFromScreen can BLOCK FOREVER in sessions
+          #    without a visible desktop (a stuck BitBlt cannot be caught), so
+          #    it runs in a child pwsh process with a hard 25 s kill.
+          Start-Sleep -Seconds 3
+          $capScript = @'
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bmp.Save($env:CAP_OUT)
+          $g.Dispose(); $bmp.Dispose()
+          '@
+          $env:CAP_OUT = Join-Path $PWD "gui-shots\99_windows_desktop_taskbar.png"
+          $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($capScript))
+          $cap = Start-Process pwsh -ArgumentList "-NoProfile","-EncodedCommand",$enc -PassThru -WindowStyle Hidden
+          if (-not $cap.WaitForExit(25000)) {
+            $cap.Kill($true)
+            Write-Warning "[smoke] Desktop capture timed out (no visible desktop in this session); skipped"
+          } else {
+            Write-Host "[smoke] desktop captured"
           }
 
           if (-not $ui.WaitForExit(30000)) { $ui.Kill(); throw "UI smoke timed out" }
           if ($ui.ExitCode -ne 0) { throw "UI smoke failed with exit code $($ui.ExitCode)" }
-          & "win-dist\dlm-cli.exe" shutdown | Out-Null
+          Write-Host "[smoke] UI exit code: $($ui.ExitCode)"
+          & $cli shutdown | Out-Null
 
       - name: Run GUI smoke (macOS)
         if: runner.os == 'macOS'

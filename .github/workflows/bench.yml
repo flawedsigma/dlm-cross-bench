@@ -41,7 +41,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macos-15 pinned (not macos-latest): since Nov 2026 GitHub's standard
+        # ARM pool (macos-26) is capacity-constrained; queued jobs get
+        # cancelled after ~15 min. GitHub staff recommend pinning macos-15
+        # until the added Mac capacity lands (Jan-Feb 2027).
+        os: [ubuntu-latest, windows-latest, macos-15]
     env:
       # Uniform build profile for every Rust app in the comparison (fairness):
       # each project's own default differs (dlm fat+1, prism thin+4), so all
