@@ -9,8 +9,9 @@ on:
         default: "caea30c8d9bfe44547279689f59e5ee22ab4a582"
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
+    paths:
+      - ".github/workflows/gui-smoke.yml"
+      - "gui_smoke.patch"
 
 permissions:
   contents: read
@@ -37,8 +38,9 @@ jobs:
 
       - uses: jurplel/install-qt-action@v4
         with:
-          version: "6.8.3"
-          modules: qtsvg
+          version: "6.10.3"
+          # no `modules:` — QtSvg ships in the default archive set for 6.x
+          # (requesting qtsvg via --modules makes aqt fail: package not found)
 
       - name: Install X11 virtual desktop tools (Linux)
         if: runner.os == 'Linux'
