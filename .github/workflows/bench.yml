@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-13]
     env:
       # Uniform build profile for every Rust app in the comparison (fairness):
       # each project's own default differs (dlm fat+1, prism thin+4), so all

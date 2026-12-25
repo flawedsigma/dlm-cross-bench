@@ -69,3 +69,14 @@ server REQ logs, and `dlm_bench_scenarios.txt`.
   feature builds BoringSSL from C sources for TLS fingerprint mimicry; its own
   cross-compile CI uses the same no-default configuration and it has no effect
   on plain loopback throughput).
+
+## macOS note (plan entitlement)
+
+On the GitHub Free plan used for these results, **macOS ARM runners could not
+be acquired** (queue gave up after multiple attempts: "The job was not
+acquired by Runner of type hosted even after multiple attempts ... jobs
+targeting macOS arm64 runners may experience longer queue times"; the
+`macos-14-arm64-us-default` configuration is reported outright as "not
+supported"). The Intel pool (`macos-13`) is used instead. To benchmark on
+Apple Silicon, run the same workflow from a paid plan or a self-hosted runner
+(change `runs-on`).
