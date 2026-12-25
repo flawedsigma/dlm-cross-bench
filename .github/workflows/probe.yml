@@ -1,0 +1,19 @@
+name: macos-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-14, macos-13]
+    steps:
+      - name: Identify runner
+        shell: bash
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu
+          sw_vers
+          echo "label=$RUNNER_OS $ImageOS $ImageVersion name=$RUNNER_NAME"
