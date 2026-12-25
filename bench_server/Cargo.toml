@@ -1,0 +1,13 @@
+[package]
+name = "bench-server"
+version = "0.1.0"
+edition = "2021"
+
+# Dependency-free on purpose: a neutral, auditable loopback HTTP/1.1 server
+# that none of the benchmarked projects had a hand in.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true

@@ -1,0 +1,168 @@
+name: cross-bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "Quick smoke run (64 MiB payload, fewer rounds)"
+        type: boolean
+        default: false
+      payload_mib:
+        description: "Payload size in MiB for the full run"
+        type: string
+        default: "1024"
+      seaway_ref:
+        description: "Seaway / DLM (librewolfsigma/dlm) git ref"
+        type: string
+        default: "caea30c8d9bfe44547279689f59e5ee22ab4a582"
+      mdm_ref:
+        description: "MDM (anefzaoui/misterdownloadmanager) git ref"
+        type: string
+        default: "d6f0ffb206a115c3a420d94c62a334aaf1ad63da"
+      prism_ref:
+        description: "Prism (FortoGraphy/prism-download-manager) git ref"
+        type: string
+        default: "849ec124a7446867b5a786fd44fc3786b10431ce"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: bench (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      # Uniform build profile for every Rust app in the comparison (fairness):
+      # each project's own default differs (dlm fat+1, prism thin+4), so all
+      # are overridden to thin LTO + 8 codegen units, matching the methodology
+      # of the earlier sandbox benchmark.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      CARGO_NET_RETRY: "5"
+      RUSTUP_MAX_RETRIES: "5"
+      SEAWAY_REF: ${{ github.event.inputs.seaway_ref || 'caea30c8d9bfe44547279689f59e5ee22ab4a582' }}
+      MDM_REF: ${{ github.event.inputs.mdm_ref || 'd6f0ffb206a115c3a420d94c62a334aaf1ad63da' }}
+      PRISM_REF: ${{ github.event.inputs.prism_ref || '849ec124a7446867b5a786fd44fc3786b10431ce' }}
+      PAYLOAD_MIB: ${{ github.event.inputs.payload_mib || '1024' }}
+      QUICK: ${{ github.event.inputs.quick || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install psutil
+        shell: bash
+        run: pip install psutil
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build neutral bench server
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path bench_server/Cargo.toml
+
+      - name: Clone apps at pinned refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          clone() {
+            dir="$1"; url="$2"; ref="$3"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch -q --depth 1 --tags origin "$ref"
+            git -C "$dir" checkout -q FETCH_HEAD
+            echo "$dir -> $(git -C "$dir" rev-parse HEAD) ($(git -C "$dir" log -1 --format=%cs))"
+          }
+          clone app_seaway https://github.com/librewolfsigma/dlm.git "$SEAWAY_REF"
+          clone app_mdm https://github.com/anefzaoui/misterdownloadmanager.git "$MDM_REF"
+          clone app_prism https://github.com/FortoGraphy/prism-download-manager.git "$PRISM_REF"
+          echo "SEAWAY_SHA=$(git -C app_seaway rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "MDM_SHA=$(git -C app_mdm rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "PRISM_SHA=$(git -C app_prism rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build Seaway (dlm-cli + dlm-bench)
+        shell: bash
+        working-directory: app_seaway
+        run: |
+          set -euo pipefail
+          cargo build --release -p dlm-cli -p dlm-bench
+
+      - name: Build MDM (app + CLI launcher)
+        shell: bash
+        working-directory: app_mdm
+        run: |
+          set -euo pipefail
+          cargo build --release -p mdm-app -p mdm-cli --no-default-features
+
+      - name: Build Prism (prism-get example)
+        shell: bash
+        working-directory: app_prism
+        run: |
+          set -euo pipefail
+          cargo build --release -p prism-engine --example prism-get
+
+      - name: Stage binaries and free build disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          S=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then S=".exe"; fi
+          mkdir -p bins
+          cp "bench_server/target/release/bench-server$S" bins/
+          cp "app_seaway/target/release/dlm-cli$S" bins/
+          cp "app_seaway/target/release/dlm-bench$S" bins/
+          cp "app_mdm/target/release/misterdownloadmanager$S" bins/
+          cp "app_mdm/target/release/misterdownloadmanager-cli$S" bins/
+          cp "app_prism/target/release/examples/prism-get$S" bins/
+          rm -rf app_seaway/target app_mdm/target app_prism/target bench_server/target
+          echo "--- staged binaries ---"
+          ls -la bins/
+          df -h . || true
+
+      - name: Run benchmark suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          S=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then S=".exe"; fi
+          export BENCH_SERVER="$PWD/bins/bench-server$S"
+          export BENCH_BIN_DLM="$PWD/bins/dlm-cli$S"
+          export BENCH_BIN_DLMBENCH="$PWD/bins/dlm-bench$S"
+          export BENCH_BIN_PRISM="$PWD/bins/prism-get$S"
+          export BENCH_BIN_MDM="$PWD/bins/misterdownloadmanager-cli$S"
+          ARGS=(--out bench_out)
+          if [[ "$QUICK" == "true" ]]; then
+            ARGS+=(--quick)
+          else
+            ARGS+=(--payload-mib "$PAYLOAD_MIB")
+          fi
+          python bench_ci.py all "${ARGS[@]}"
+
+      - name: Show env info
+        if: always()
+        shell: bash
+        run: cat bench_out/env_info.json bench_out/tools.json 2>/dev/null || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ matrix.os }}
+          if-no-files-found: warn
+          path: |
+            bench_out/*.csv
+            bench_out/*.json
+            bench_out/logs/**
