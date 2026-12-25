@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-13]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     env:
       # Uniform build profile for every Rust app in the comparison (fairness):
       # each project's own default differs (dlm fat+1, prism thin+4), so all
@@ -101,6 +101,9 @@ jobs:
           cargo build --release -p dlm-cli -p dlm-bench
 
       - name: Build MDM (app + CLI launcher)
+        # Fault-tolerant: if MDM does not build on this OS (e.g. aarch64
+        # macOS dep gap), bench_ci.py skips it instead of failing the job.
+        continue-on-error: true
         shell: bash
         working-directory: app_mdm
         run: |
@@ -108,6 +111,7 @@ jobs:
           cargo build --release -p mdm-app -p mdm-cli --no-default-features
 
       - name: Build Prism (prism-get example)
+        continue-on-error: true
         shell: bash
         working-directory: app_prism
         run: |
@@ -124,9 +128,16 @@ jobs:
           cp "bench_server/target/release/bench-server$S" bins/
           cp "app_seaway/target/release/dlm-cli$S" bins/
           cp "app_seaway/target/release/dlm-bench$S" bins/
-          cp "app_mdm/target/release/misterdownloadmanager$S" bins/
-          cp "app_mdm/target/release/misterdownloadmanager-cli$S" bins/
-          cp "app_prism/target/release/examples/prism-get$S" bins/
+          for f in \
+            "app_mdm/target/release/misterdownloadmanager$S" \
+            "app_mdm/target/release/misterdownloadmanager-cli$S" \
+            "app_prism/target/release/examples/prism-get$S"; do
+            if [[ -f "$f" ]]; then
+              cp "$f" bins/
+            else
+              echo "WARN: missing binary (build failed or unsupported on this OS): $f"
+            fi
+          done
           rm -rf app_seaway/target app_mdm/target app_prism/target bench_server/target
           echo "--- staged binaries ---"
           ls -la bins/

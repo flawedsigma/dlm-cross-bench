@@ -1,0 +1,77 @@
+diff --git a/apps/ui-qt/src/main.cpp b/apps/ui-qt/src/main.cpp
+index bee5544..6c98897 100644
+--- a/apps/ui-qt/src/main.cpp
++++ b/apps/ui-qt/src/main.cpp
+@@ -3,12 +3,26 @@
+ #include "widgets/MainWindow.h"
+ 
+ #include <QApplication>
++#include <QDebug>
++#include <QDir>
++#include <QFile>
+ #include <QIcon>
++#include <QTimer>
+ 
+ #ifdef Q_OS_WIN
+ #include <shobjidl.h>
+ #endif
+ 
++namespace {
++
++QString readResourceText(const QString& resourcePath) {
++    QFile f(resourcePath);
++    if (!f.open(QIODevice::ReadOnly)) return QString();
++    return QString::fromUtf8(f.readAll());
++}
++
++} // namespace
++
+ int main(int argc, char* argv[]) {
+ #ifdef Q_OS_WIN
+     // Explicit AppUserModelID BEFORE QApplication: required for correct
+@@ -29,5 +43,45 @@ int main(int argc, char* argv[]) {
+     win.show();
+     client.start();
+ 
++    // Optional CI smoke mode: `--smoke-shots <dir>` renders the four
++    // theme/locale states to PNG via QWidget::grab() (works on headless
++    // runners, needs no OS screen-recording permission) and exits:
++    //   0 = all shots saved + daemon IPC ready
++    //   2 = daemon not connected when shots finished
++    //   3 = at least one shot failed to save
++    const QStringList args = app.arguments();
++    const int shotIdx = args.indexOf(QStringLiteral("--smoke-shots"));
++    if (shotIdx >= 0 && shotIdx + 1 < args.size()) {
++        const QString outDir = args.at(shotIdx + 1);
++        QDir().mkpath(outDir);
++        int shotsFailed = 0;
++        auto saveShot = [&](const QString& name) {
++            app.processEvents();
++            if (!win.grab().save(QDir(outDir).filePath(name))) {
++                ++shotsFailed;
++                qWarning() << "smoke-shots: failed to save" << name;
++            }
++        };
++        QTimer::singleShot(2000, [&]() {
++            saveShot(QStringLiteral("01_en_light.png"));
++            LocaleManager::instance().load(QStringLiteral("fa"));
++            QTimer::singleShot(300, [&]() {
++                saveShot(QStringLiteral("02_fa_light_rtl.png"));
++                qApp->setStyleSheet(readResourceText(QStringLiteral(":/themes/classic_dark.qss")));
++                QTimer::singleShot(300, [&]() {
++                    saveShot(QStringLiteral("03_fa_dark_rtl.png"));
++                    LocaleManager::instance().load(QStringLiteral("en"));
++                    QTimer::singleShot(300, [&]() {
++                        saveShot(QStringLiteral("04_en_dark_restored.png"));
++                        const bool ready = client.isReady();
++                        qDebug() << "smoke-shots: daemon ready =" << ready
++                                 << "| shots failed =" << shotsFailed;
++                        app.exit(shotsFailed > 0 ? 3 : (ready ? 0 : 2));
++                    });
++                });
++            });
++        });
++    }
++
+     return app.exec();
+ }

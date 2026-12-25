@@ -1,0 +1,210 @@
+name: gui-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      seaway_ref:
+        description: "Seaway / DLM (librewolfsigma/dlm) git ref"
+        type: string
+        default: "caea30c8d9bfe44547279689f59e5ee22ab4a582"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+jobs:
+  gui-smoke:
+    name: gui-smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      SEAWAY_REF: ${{ github.event.inputs.seaway_ref || 'caea30c8d9bfe44547279689f59e5ee22ab4a582' }}
+      SMOKE_URL: "https://example.com/seaway-smoke-test.bin"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          modules: qtsvg
+
+      - name: Install X11 virtual desktop tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb openbox xdotool libxcb-cursor0 fonts-dejavu-core imagemagick
+
+      - name: Clone Seaway at pinned ref and apply smoke patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q app_seaway
+          git -C app_seaway remote add origin https://github.com/librewolfsigma/dlm.git
+          git -C app_seaway fetch -q --depth 1 origin "$SEAWAY_REF"
+          git -C app_seaway checkout -q FETCH_HEAD
+          echo "SEAWAY_SHA=$(git -C app_seaway rev-parse HEAD)"
+          git -C app_seaway apply --verbose "$GITHUB_WORKSPACE/gui_smoke.patch"
+          echo "smoke-shots patch applied"
+
+      - name: Build engine binaries (dlm-cli + dlm-daemon)
+        shell: bash
+        working-directory: app_seaway
+        run: cargo build --release -p dlm-cli -p dlm-daemon
+
+      - name: Configure + build Qt UI (Linux/macOS, Ninja)
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: app_seaway
+        run: |
+          set -euo pipefail
+          cmake -S apps/ui-qt -B build-qt -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-qt --parallel
+
+      - name: Configure + build Qt UI (Windows, default VS generator)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: app_seaway
+        run: |
+          cmake -S apps/ui-qt -B build-qt
+          cmake --build build-qt --config Release --parallel
+          if (-not (Test-Path "build-qt\Release\dlm-ui-qt.exe")) { throw "dlm-ui-qt.exe not found in build-qt\Release" }
+
+      - name: Stage dist dir (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app_seaway/target/release/dlm-cli app_seaway/target/release/dlm-daemon dist/
+          cp app_seaway/build-qt/dlm-ui-qt dist/
+          ls -la dist/
+
+      - name: Stage dist dir + windeployqt (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path win-dist | Out-Null
+          Copy-Item app_seaway\target\release\dlm-cli.exe win-dist\
+          Copy-Item app_seaway\target\release\dlm-daemon.exe win-dist\
+          Copy-Item app_seaway\build-qt\Release\dlm-ui-qt.exe win-dist\
+          windeployqt --release --no-translations --no-opengl-sw win-dist\dlm-ui-qt.exe
+          Get-ChildItem win-dist | Select-Object Name, Length
+
+      - name: Stage app bundle (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app_seaway/target/release/dlm-cli app_seaway/target/release/dlm-daemon dist/
+          cp -R app_seaway/build-qt/dlm-ui-qt.app dist/
+          # DaemonClient spawns dlm-daemon from applicationDirPath (inside the bundle)
+          cp dist/dlm-daemon dist/dlm-ui-qt.app/Contents/MacOS/
+          ls -la dist dist/dlm-ui-qt.app/Contents/MacOS
+
+      - name: Run GUI smoke under Xvfb + openbox (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p gui-shots
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            set -euo pipefail
+            openbox &
+            WM=$!
+            sleep 1
+            ./dist/dlm-cli add "$SMOKE_URL" --filename seaway-smoke-test.bin --paused
+            ./dist/dlm-ui-qt --smoke-shots "$PWD/gui-shots" &
+            UI=$!
+            sleep 2.6
+            xdotool search --name Seaway windowactivate || true
+            import -window root "$PWD/gui-shots/99_linux_desktop_openbox.png" || true
+            RC=0
+            wait $UI || RC=$?
+            ./dist/dlm-cli shutdown || true
+            kill $WM 2>/dev/null || true
+            exit $RC
+          '
+
+      - name: Verify PE icon, run GUI smoke, capture desktop (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path gui-shots | Out-Null
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          $exe = (Resolve-Path "win-dist\dlm-ui-qt.exe").Path
+
+          # 1. Windows Explorer/Taskbar must be able to read the embedded PE icon
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          if ($null -eq $ico) { throw "No embedded PE icon found in $exe" }
+          $ico.ToBitmap().Save((Join-Path $PWD "gui-shots\00_exe_icon.png"))
+          Write-Host "PE icon extracted OK"
+
+          # 2. Queue one paused job (auto-spawns the daemon beside dlm-cli.exe)
+          & "win-dist\dlm-cli.exe" add $env:SMOKE_URL --filename seaway-smoke-test.bin --paused | Out-Null
+
+          # 3. Launch UI in smoke mode
+          $ui = Start-Process -FilePath $exe -ArgumentList "--smoke-shots","gui-shots" -PassThru
+
+          # 4. Best-effort capture of the real Windows desktop + taskbar while the UI is up
+          try {
+            Start-Sleep -Seconds 3
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bmp.Save((Join-Path $PWD "gui-shots\99_windows_desktop_taskbar.png"))
+            $g.Dispose(); $bmp.Dispose()
+          } catch {
+            Write-Warning "Desktop capture failed (session without a visible desktop): $($_.Exception.Message)"
+          }
+
+          if (-not $ui.WaitForExit(30000)) { $ui.Kill(); throw "UI smoke timed out" }
+          if ($ui.ExitCode -ne 0) { throw "UI smoke failed with exit code $($ui.ExitCode)" }
+          & "win-dist\dlm-cli.exe" shutdown | Out-Null
+
+      - name: Run GUI smoke (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p gui-shots
+          ./dist/dlm-cli add "$SMOKE_URL" --filename seaway-smoke-test.bin --paused
+          RC=0
+          ./dist/dlm-ui-qt.app/Contents/MacOS/dlm-ui-qt --smoke-shots "$PWD/gui-shots" || RC=$?
+          if [[ $RC -ne 0 ]]; then
+            echo "cocoa platform exit=$RC; retrying with QT_QPA_PLATFORM=offscreen"
+            rm -f gui-shots/*.png
+            RC=0
+            QT_QPA_PLATFORM=offscreen ./dist/dlm-ui-qt.app/Contents/MacOS/dlm-ui-qt --smoke-shots "$PWD/gui-shots" || RC=$?
+          fi
+          ./dist/dlm-cli shutdown || true
+          exit $RC
+
+      - name: Verify required screenshots exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          ok=1
+          for f in 01_en_light.png 02_fa_light_rtl.png 03_fa_dark_rtl.png 04_en_dark_restored.png; do
+            if [[ ! -s "gui-shots/$f" ]]; then echo "MISSING/EMPTY: $f"; ok=0; fi
+          done
+          ls -la gui-shots/
+          [[ $ok -eq 1 ]] || exit 1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-shots-${{ matrix.os }}
+          if-no-files-found: warn
+          path: gui-shots/*.png
